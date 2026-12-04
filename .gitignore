@@ -1,0 +1,8 @@
+/build/
+/ui/dist/
+/ui/node_modules/
+/test-results/
+
+.DS_Store
+.env
+.env.*
