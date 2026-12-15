@@ -1,0 +1,14 @@
+<?xml version="1.0" standalone="yes"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>ClearMenu</title>
+        <item>
+            <title>1.1.0</title>
+            <pubDate>Tue, 15 Dec 2026 15:17:31 +0530</pubDate>
+            <sparkle:version>5</sparkle:version>
+            <sparkle:shortVersionString>1.1.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/krsambhav/clearmenu/releases/download/v1.1.0/ClearMenu-1.1.0.zip" length="2417581" type="application/octet-stream" sparkle:edSignature="o75ecqh+ihEEqVuggUScDWfxtxoRdqsPRasCETZHsZ7HkQcVfmc6cQKR/nYOlW0BxpOKMTXGMXeVpPiIZow2Dg=="/>
+        </item>
+    </channel>
+</rss>
