@@ -3,12 +3,12 @@
     <channel>
         <title>ClearMenu</title>
         <item>
-            <title>1.1.0</title>
-            <pubDate>Tue, 15 Dec 2026 15:17:31 +0530</pubDate>
-            <sparkle:version>5</sparkle:version>
-            <sparkle:shortVersionString>1.1.0</sparkle:shortVersionString>
+            <title>1.1.1</title>
+            <pubDate>Tue, 15 Dec 2026 15:29:20 +0530</pubDate>
+            <sparkle:version>7</sparkle:version>
+            <sparkle:shortVersionString>1.1.1</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>27.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/krsambhav/clearmenu/releases/download/v1.1.0/ClearMenu-1.1.0.zip" length="2417581" type="application/octet-stream" sparkle:edSignature="o75ecqh+ihEEqVuggUScDWfxtxoRdqsPRasCETZHsZ7HkQcVfmc6cQKR/nYOlW0BxpOKMTXGMXeVpPiIZow2Dg=="/>
+            <enclosure url="https://github.com/krsambhav/clearmenu/releases/download/v1.1.1/ClearMenu-1.1.1.zip" length="2426594" type="application/octet-stream" sparkle:edSignature="7lpdeyWSVUjwNZWzTVLzi7HNdNSbQ45FuH4rPNNMX727jKMfkJBV32QuvIT5TIrfl+lyPrPleCljCb+OeWL5Aw=="/>
         </item>
     </channel>
 </rss>
