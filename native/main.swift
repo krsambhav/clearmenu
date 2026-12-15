@@ -93,6 +93,11 @@ struct RunningApp: Sendable {
     let pid: pid_t
 
     func menuBarEntry() -> Entry? {
+        guard let items = menuItems(), !items.isEmpty else { return nil }
+        return Entry(id: id, name: name)
+    }
+
+    private func menuItems() -> [AXUIElement]? {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.22)
         var extras: CFTypeRef?
@@ -102,8 +107,38 @@ struct RunningApp: Sendable {
         AXUIElementSetMessagingTimeout(bar, 0.22)
         var children: CFTypeRef?
         guard AXUIElementCopyAttributeValue(bar, kAXChildrenAttribute as CFString, &children) == .success,
-              let items = children as? [AXUIElement], !items.isEmpty else { return nil }
-        return Entry(id: id, name: name)
+              let items = children as? [AXUIElement] else { return nil }
+        return items
+    }
+
+    // Hidden extras can keep reporting their last frame. Check which process
+    // actually owns the item at its center, without capturing the screen.
+    func iconIsVisible() -> Bool? {
+        guard let items = menuItems() else { return nil }
+        let desktop = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(desktop, 0.2)
+        var measured = items.isEmpty
+        for item in items {
+            AXUIElementSetMessagingTimeout(item, 0.2)
+            var position: CFTypeRef?
+            var size: CFTypeRef?
+            var origin = CGPoint.zero
+            var extent = CGSize.zero
+            guard AXUIElementCopyAttributeValue(item, kAXPositionAttribute as CFString, &position) == .success,
+                  AXUIElementCopyAttributeValue(item, kAXSizeAttribute as CFString, &size) == .success,
+                  let position, let size, CFGetTypeID(position) == AXValueGetTypeID(),
+                  CFGetTypeID(size) == AXValueGetTypeID(),
+                  AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+                  AXValueGetValue(size as! AXValue, .cgSize, &extent) else { continue }
+            let frame = CGRect(origin: origin, size: extent)
+            var hit: AXUIElement?
+            var owner: pid_t = 0
+            guard AXUIElementCopyElementAtPosition(desktop, Float(frame.midX), Float(frame.midY), &hit) == .success,
+                  let hit, AXUIElementGetPid(hit, &owner) == .success else { continue }
+            if owner == pid { return true }
+            measured = true
+        }
+        return measured ? false : nil
     }
 }
 
@@ -208,7 +243,7 @@ extension NSImage {
     }
 
     private func synchronizeLiveActivities() {
-        guard !applying, activityPaused != shouldPause(for: saved) else { return }
+        guard !applying, retryRequest == nil, activityPaused != shouldPause(for: saved) else { return }
         apply(saved, reveal: revealUntil)
     }
     // A replacement process needs a fresh assertion even when its bundle ID is unchanged.
@@ -217,6 +252,55 @@ extension NSImage {
     private var timer: Timer?
     private var scanTicker = 0
     private var showWarning = false
+    private var checks: [String: Task<Void, Never>] = [:]
+    private var unconfirmed = Set<String>()
+
+    private func verifyIcon(_ id: String, usingNativeSwitch: Bool) {
+        checks.removeValue(forKey: id)?.cancel()
+        unconfirmed.remove(id)
+        guard revealUntil == nil, AXIsProcessTrusted(), !id.hasPrefix("system:"),
+              let app = apps.first(where: { $0.bundleIdentifier == id }), entries[id] != nil else { return }
+        let owner = RunningApp(id: id, name: app.localizedName ?? id, pid: app.processIdentifier)
+        let expected = saved.hidden[id] == nil
+        checks[id] = Task { [weak self] in
+            var consecutive = 0
+            let start = Date()
+            let deadline = start.addingTimeInterval(25)
+            var retries: [TimeInterval] = [1.2, 4, 10, 17]
+            while Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+                let visible = await Task.detached(priority: .utility) { owner.iconIsVisible() }.value
+                guard !Task.isCancelled, let self else { return }
+                if app.isTerminated || self.revealUntil != nil || (self.saved.hidden[id] == nil) != expected {
+                    self.checks[id] = nil
+                    self.publish()
+                    return
+                }
+                // A preference write can succeed before MenuBarAgent reloads it.
+                // Republish only while this request is still current and observable.
+                if usingNativeSwitch, visible == !expected, !self.applying, self.retryRequest == nil,
+                   let next = retries.first, Date().timeIntervalSince(start) >= next,
+                   self.saved.hideLiveActivities != true, !self.nativeHidingUnavailable,
+                   self.lastNativeTargets.contains(id) == !expected {
+                    retries.removeFirst()
+                    try? await self.nativeMenuBar.apply(hiding: self.lastNativeTargets,
+                                                        showing: expected ? id : nil, refresh: true)
+                    guard !Task.isCancelled else { return }
+                }
+                consecutive = visible == expected ? consecutive + 1 : 0
+                if consecutive >= 2 {
+                    self.checks[id] = nil
+                    self.publish()
+                    return
+                }
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.checks[id] = nil
+            self.unconfirmed.insert(id)
+            self.publish()
+        }
+    }
     #if !CLEARMENU_TEST
     private let updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
     #endif
@@ -481,7 +565,7 @@ extension NSImage {
                 // If restoration fails, remain in the fully visible state and surface the error.
                 revealUntil = nil
                 apply(saved, reveal: nil)
-            } else if rosterChanged && revealUntil == nil && !saved.hidden.isEmpty {
+            } else if retryRequest == nil && rosterChanged && revealUntil == nil && !saved.hidden.isEmpty {
                 apply(saved, reveal: nil)
             }
             lastRunning = running
@@ -554,6 +638,7 @@ extension NSImage {
         bridgeTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(4))
             while let self, !Task.isCancelled {
+                if self.retryRequest != nil { return }
                 if !self.applying {
                     // Native switches are already applied, so this pass drops the assertion.
                     self.apply(self.saved, reveal: self.revealUntil)
@@ -632,7 +717,8 @@ extension NSImage {
             let showing = id.flatMap { hidden[$0] == nil && !$0.hasPrefix("system:") ? $0 : nil }
             if id != nil { showWarning = false }
             do {
-                try await nativeMenuBar.apply(hiding: nativeTargets, showing: showing)
+                try await nativeMenuBar.apply(hiding: nativeTargets, showing: showing,
+                                              refresh: id.map { unconfirmed.contains($0) } ?? false)
                 // MenuBarAgent picks up switch changes only after a delay. Hide newly
                 // switched-off apps with the assertion right away, then release it.
                 let fresh = nativeTargets.subtracting(lastNativeTargets)
@@ -668,6 +754,9 @@ extension NSImage {
                     self.revealUntil = date
                     self.activityPaused = pause
                     self.save(proposed)
+                    if let id {
+                        self.verifyIcon(id, usingNativeSwitch: !self.nativeHidingUnavailable && proposed.hideLiveActivities != true)
+                    }
                 }
                 self.publish()
             }
@@ -750,6 +839,10 @@ extension NSImage {
         let shownRows = try! PropertyListSerialization.propertyList(from: shown, format: nil) as! [Any]
         require(journal == owned && (shownRows[3] as? [String: Any])?["isAllowed"] as? Bool == true
             && (shownRows[1] as? [String: Any])?["isAllowed"] as? Bool == false, "explicit Show repairs only the requested switch")
+        let reordered: [Any] = [denied, ["isAllowed": true], permitted, ["isAllowed": false, "custom": 93]]
+        let reorderedData = try! PropertyListSerialization.data(fromPropertyList: reordered, format: .binary, options: 0)
+        require(try! NativeMenuBar.matches(reorderedData, previous: [], desired: ["local.test.permitted"], showing: "local.test.denied"), "verify switch values despite reordered metadata")
+        require(try! !NativeMenuBar.matches(initialData, previous: [], desired: [], showing: "local.test.denied"), "detect stale disabled switch")
         var activityLog = LiveActivities()
         let started = LiveActivityEvent(eventMessage: LiveActivities.start + "AABBCCDD", timestamp: "2026-12-03 12:00:00.000000+0000", processID: 1)
         let ended = LiveActivityEvent(eventMessage: LiveActivities.stop[1] + "AABBCCDD", timestamp: "2026-12-03 12:01:00.000000+0000", processID: 1)
@@ -867,7 +960,8 @@ extension NSImage {
         for (id, name) in saved.hidden where roster[id] == nil { roster[id] = Entry(id: id, name: name) }
         let snapshot: [String: Any] = [
             "items": roster.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }.map {
-                ["id": $0.id, "name": $0.name, "icon": $0.icon ?? "", "hidden": saved.hidden[$0.id] != nil]
+                ["id": $0.id, "name": $0.name, "icon": $0.icon ?? "", "hidden": saved.hidden[$0.id] != nil,
+                 "checking": checks[$0.id] != nil, "unconfirmed": unconfirmed.contains($0.id)]
             },
             "showWarning": showWarning, "trusted": AXIsProcessTrusted(), "available": CMAssessmentAvailable(),
             "busy": applying, "scanning": scanning, "error": error ?? "",
@@ -935,14 +1029,17 @@ extension NSImage {
                 apply(proposed, reveal: date.flatMap { $0 > Date() ? $0 : nil }, toggling: id)
             }
         case "toggle":
-            guard let id = body["id"] as? String, id != ownID,
+            guard !applying, let enabled = body["enabled"] as? Bool, let id = body["id"] as? String, id != ownID,
                   let name = (entries[id] ?? SystemItem.entries[id] ?? supplementalEntry(for: id))?.name ?? saved.hidden[id] else { return }
             var proposed = saved
             proposed.knownMenuBarApps?.insert(id)
-            if proposed.hidden.removeValue(forKey: id) == nil {
+            if enabled {
+                proposed.hidden.removeValue(forKey: id)
+            } else {
                 proposed.hidden[id] = name
             }
-            apply(proposed, reveal: revealUntil, toggling: id)
+            // A direct switch choice ends temporary reveal.
+            apply(proposed, reveal: nil, toggling: id)
         default: break
         }
     }

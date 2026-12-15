@@ -73,7 +73,7 @@ test("switch previews pending changes and rolls back after failure", async ({ pa
   const toggle = page.getByRole("switch", { name: "Show Slack in menu bar" })
   await expect(toggle).not.toBeChecked()
   await toggle.click()
-  await expectMessages(page, { action: "toggle", id: rows[2].id })
+  await expectMessages(page, { action: "toggle", id: rows[2].id, enabled: true })
   await update(page, { busy: true, pendingToggle: { id: rows[2].id, hidden: false } })
   await expect(toggle).toBeDisabled()
   await expect(toggle).toBeChecked()
@@ -81,7 +81,7 @@ test("switch previews pending changes and rolls back after failure", async ({ pa
   await update(page, { error: "macOS did not respond. Try again." })
   await expect(toggle).not.toBeChecked()
   await page.getByRole("button", { name: "Retry" }).click()
-  await expectMessages(page, { action: "toggle", id: rows[2].id }, { action: "retry" })
+  await expectMessages(page, { action: "toggle", id: rows[2].id, enabled: true }, { action: "retry" })
   await update(page, { items: rows.map(item => item.name === "Slack" ? { ...item, hidden: false } : item) })
   await expect(toggle).toBeChecked()
   await toggle.click()
@@ -92,6 +92,18 @@ test("switch previews pending changes and rolls back after failure", async ({ pa
   })
   await expect(toggle).not.toBeChecked()
   await expect(page.getByText("Hiding…", { exact: true })).toBeVisible()
+})
+
+test("waits for the icon and retries the same choice without inverting it", async ({ page }) => {
+  const item = page.getByRole("switch", { name: "Show Slack in menu bar" })
+  await update(page, { items: [{ ...rows[2], hidden: false, checking: true }, rows[0]] })
+  await expect(item).toBeDisabled()
+  await expect(page.getByText("Showing…")).toBeVisible()
+  await expect(page.getByRole("switch", { name: "Show 1Password in menu bar" })).toBeEnabled()
+  await update(page, { items: [{ ...rows[2], hidden: false, unconfirmed: true }] })
+  await page.getByRole("button", { name: "Retry Slack" }).click()
+  await item.click()
+  await expectMessages(page, { action: "toggle", id: rows[2].id, enabled: true }, { action: "toggle", id: rows[2].id, enabled: false })
 })
 
 test("offers macOS settings when an allowed icon may still be blocked", async ({ page }) => {

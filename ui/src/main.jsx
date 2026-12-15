@@ -144,12 +144,15 @@ function App() {
               <li key={item.id} className="item">
                 <AppIcon item={item} />
                 <div className="item-name"><strong>{item.name}</strong>{systemIcons[item.id] && <span>System control</span>}</div>
-                <span className="item-visibility">{item.hidden ? <EyeOff size={15} /> : <Eye size={15} />}{state.pendingToggle?.id === item.id
+                <span className="item-visibility" role="status">{item.checking ? <RefreshCw className="spinning" size={15} /> : item.hidden ? <EyeOff size={15} /> : <Eye size={15} />}{state.pendingToggle?.id === item.id
                   ? (state.pendingToggle.hidden ? "Hiding…" : "Showing…")
-                  : item.hidden ? "Hidden" : "Allowed"}</span>
+                  : item.checking ? (item.hidden ? "Hiding…" : "Showing…")
+                    : item.unconfirmed ? "Unconfirmed" : item.hidden ? "Hidden" : "Allowed"}</span>
+                  {item.unconfirmed && <Button size="sm" variant="outline" disabled={controlsDisabled}
+                    aria-label={`Retry ${item.name}`} onClick={() => send("toggle", { id: item.id, enabled: !item.hidden })}>Retry</Button>}
                 <Switch aria-label={`Show ${item.name} in menu bar`}
                   checked={state.pendingToggle?.id === item.id ? !state.pendingToggle.hidden : !item.hidden}
-                  disabled={controlsDisabled} onCheckedChange={() => send("toggle", { id: item.id })} />
+                  disabled={controlsDisabled || item.checking} onCheckedChange={enabled => send("toggle", { id: item.id, enabled })} />
               </li>,
             )}</ul> : <div className="empty-state">
               <span className="empty-icon">{query ? <Search size={22} /> : <ListFilter size={22} />}</span>

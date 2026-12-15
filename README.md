@@ -6,6 +6,10 @@ Unzip ClearMenu, drag it to Applications and open it. Choose **Open ClearMenu** 
 
 Version 1.1 uses one list. It imports your previously selected layout and leaves the original preferences intact. The popup shows the version and build number. Use **Check for Updates…** to download and install a signed update through Sparkle. ClearMenu also checks periodically for new releases. Older versions need a one-time manual installation.
 
+## Switching icons
+
+Use the app switch directly in ClearMenu. On shows the icon and off hides it. While a change is pending, the row shows **Showing…** or **Hiding…**. For running apps with accessible menu items, ClearMenu checks which app owns the icon at its menu bar position and automatically retries delayed switch changes. If it cannot confirm the result, **Retry** on the row repeats the same choice. Changing a switch during temporary reveal ends the reveal.
+
 ## Missing icons
 
 - Enable ClearMenu in **System Settings → Privacy & Security → Device Control and Data Access** (Accessibility) so it can discover running menu bar apps. ClearMenu uses app icons and Accessibility metadata. It does not request Screen Recording.

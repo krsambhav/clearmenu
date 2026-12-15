@@ -14,10 +14,10 @@ final class NativeMenuBar: @unchecked Sendable {
 
     private var applied: Set<String>?
 
-    func apply(hiding desired: Set<String>, showing: String? = nil) async throws {
+    func apply(hiding desired: Set<String>, showing: String? = nil, refresh: Bool = false) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async {
-                continuation.resume(with: Result { try self.updateSwitches(hiding: desired, showing: showing) })
+                continuation.resume(with: Result { try self.updateSwitches(hiding: desired, showing: showing, refresh: refresh) })
             }
         }
     }
@@ -26,7 +26,19 @@ final class NativeMenuBar: @unchecked Sendable {
         try queue.sync { try updateSwitches(hiding: []) }
     }
 
-    private func updateSwitches(hiding desired: Set<String>, showing: String? = nil) throws {
+    private func updateSwitches(hiding desired: Set<String>, showing: String? = nil, refresh: Bool = false) throws {
+        // The preferences daemon may briefly return stale data during a write.
+        // Re-read and merge on each attempt instead of replaying an old domain.
+        for delay in [0.0, 0.18, 0.45] {
+            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+            do {
+                try reconcile(hiding: desired, showing: showing, refresh: refresh)
+                return
+            } catch where delay < 0.45 { continue }
+        }
+    }
+
+    private func reconcile(hiding desired: Set<String>, showing: String?, refresh: Bool) throws {
         let previous = managed
         if previous.isEmpty && desired.isEmpty && showing == nil {
             applied = desired
@@ -34,7 +46,7 @@ final class NativeMenuBar: @unchecked Sendable {
         }
         // An explicit Show can repair a switch disabled outside our journal.
         // Never reuse a cached success after a partial or unverified write.
-        guard applied != desired || showing != nil || !previous.isSubset(of: desired) else { return }
+        guard refresh || applied != desired || showing != nil || !previous.isSubset(of: desired) else { return }
         applied = nil
         // An allow-list assertion cannot undo a disabled macOS switch.
         var restoring = !previous.isSubset(of: desired)
@@ -47,7 +59,7 @@ final class NativeMenuBar: @unchecked Sendable {
             let (updated, owned) = try Self.update(data, previous: previous, desired: desired, showing: showing)
             // Keep the original journal until the OS acknowledges the write, so a restart
             // can restore any switches that a partially completed update turned off.
-            if updated != data {
+            if updated != data || refresh {
                 store(previous.union(owned))
                 restoring = restoring || showing != nil
                 plist["trackedApplications"] = updated
@@ -60,7 +72,8 @@ final class NativeMenuBar: @unchecked Sendable {
                 _ = try defaults(["import", domain, file.path])
                 let verified = try defaults(["export", domain, "-"])
                 guard let domain = try PropertyListSerialization.propertyList(from: verified, format: nil) as? [String: Any],
-                      domain["trackedApplications"] as? Data == updated else {
+                      let actual = domain["trackedApplications"] as? Data,
+                      try Self.matches(actual, previous: previous, desired: desired, showing: showing) else {
                     throw NativeMenuBarError.settingsUnavailable
                 }
             }
@@ -69,6 +82,13 @@ final class NativeMenuBar: @unchecked Sendable {
         } catch {
             throw restoring ? NativeMenuBarError.restoreFailed : NativeMenuBarError.settingsUnavailable
         }
+    }
+
+    // macOS can reorder entries or update unrelated metadata while we verify.
+    // A second merge must leave every requested switch unchanged.
+    static func matches(_ actual: Data, previous: Set<String>, desired: Set<String>, showing: String?) throws -> Bool {
+        let (merged, _) = try update(actual, previous: previous, desired: desired, showing: showing)
+        return merged == actual
     }
 
     private func store(_ ids: Set<String>) {
