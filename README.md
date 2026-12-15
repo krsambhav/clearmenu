@@ -1,38 +1,33 @@
 # ClearMenu
 
-ClearMenu keeps the macOS menu bar manageable. Hide individual apps, save visibility layouts, and reveal everything for 15 seconds when you need it. Requires macOS 27 or later.
+[Download ClearMenu for Apple silicon](https://github.com/krsambhav/clearmenu/releases/latest) · Requires macOS 27 or later.
 
-- Click the menu bar icon to view the active layout and its quick actions.
-- Choose **Open ClearMenu** in the popover to manage layouts and app visibility.
-- Press **Option–Command–M** to open search from anywhere, or **Command–K** to focus search inside ClearMenu.
+Unzip ClearMenu, drag it to Applications and open it. Choose **Open ClearMenu** from its menu bar icon to search, filter and switch individual apps on or off. **Reveal for 15 seconds** temporarily restores items hidden by ClearMenu. Press **Option–Command–M** to open search or **Command–K** inside the window.
 
-## Permissions and behavior
+Version 1.1 uses one list. It imports your previously selected layout and leaves the original preferences intact. The popup shows the version and build number. Use **Check for Updates…** to download and install a signed update through Sparkle. ClearMenu also checks periodically for new releases. Older versions need a one-time manual installation.
 
-On first launch, choose **Open Settings** and enable ClearMenu under **Privacy & Security → Device Control and Data Access** (the Accessibility permission on macOS 27). ClearMenu reads status item metadata using Accessibility and displays normal app icons from AppKit. It has no screen-capture code or Screen Recording permission requirement. Layouts are stored locally.
+## Missing icons
 
-Visibility works at the app level. All menu bar items owned by the same app share a switch. Use the macOS menu bar’s standard Command-drag gesture to arrange visible items. Layouts save visibility. The macOS 27 visibility control is private and can change in system updates. Some system extras and Notification Center may be unavailable while a layout is hiding apps. **Hide Live Activities** is off by default. When ClearMenu detects a notch Live Activity through macOS menu bar events, it temporarily uses the per-app macOS menu bar switches to keep app icons hidden. This compatibility method requires Full Disk Access for the protected menu bar preferences. ClearMenu restores switches it changed when the activity ends or the app quits. macOS controls may remain visible during a Live Activity. **Reveal all** or quitting ClearMenu releases the visibility control.
+- Enable ClearMenu in **System Settings → Privacy & Security → Device Control and Data Access** (Accessibility) so it can discover running menu bar apps. ClearMenu uses app icons and Accessibility metadata. It does not request Screen Recording.
+- Check that the other app is running and has its menu bar icon enabled. Look under **System Settings → Menu Bar** too. **Allowed** means ClearMenu permits the item. macOS controls whether it fits in the available space.
+- With Full Disk Access, turning a switch off and back on lets ClearMenu repair a disabled macOS app switch. If restoration fails, check permissions and choose **Retry**. All items owned by one app share a switch.
+- Turn off **Hide new items** if newly detected apps should appear automatically.
 
-## Build
+## How hiding works
 
-Install Node.js 22 or newer and the Xcode Command Line Tools. Run:
+ClearMenu uses macOS per-app switches when available. It records which switches it turned off for restoration on quit. Without Full Disk Access, or when hiding Clock, Control Center or Live Activities, it can use a private macOS visibility control. That control may interfere with Notification Center and can change in system updates. During Live Activities some items may remain visible. Use **Reveal all** or quit to release the control.
+
+## Build and test
+
+Install Node.js 22 or later and the Xcode Command Line Tools. The build fetches a checksum-pinned Sparkle framework.
 
 ```sh
 ./scripts/build.sh
 open build/ClearMenu.app
-```
-
-The script builds the shadcn interface, compiles the AppKit host, and verifies the signed bundle. The packaged app runs offline.
-
-For repeated local installs, run `./scripts/setup-local-signing.sh` once before building. Future builds use the same certificate and app identifier. Install updates at the same path, normally `/Applications/ClearMenu.app`. The first move from an ad-hoc build to the local certificate can require granting access again. Keep the local signing identity for future updates.
-
-## Test
-
-```sh
-cd ui
-npx playwright install webkit
-npm test
-cd ..
+(cd ui && npx playwright install webkit && npm test)
 ./scripts/native-test.sh
 ```
 
-Run the native test from a macOS 27 desktop session after building. It launches an isolated copy of ClearMenu and a temporary status item, exercises the actual WebKit bridge and macOS visibility API, and checks saved layouts. It injects the fixture into the app list so the test can run without granting Accessibility to the temporary copy. The WebKit suite covers filter and search behavior, keyboard navigation, layout management, pending and failed operations, settings handoff, and light and dark layouts at the supported window sizes.
+For repeated local development, run `scripts/setup-local-signing.sh` once. For distribution, set `CLEARMENU_DEVELOPER_ID` to a Developer ID Application signing identity before building. Run `scripts/notarize.sh build/ClearMenu.app` with a configured notarytool keychain profile in `NOTARY_PROFILE`. Archive the stapled app with ditto and sign the final ZIP with Sparkle before publishing the feed. Forks should configure their own update URL and public key in native/Info.plist.
+
+The native suite runs in a logged-in desktop session. It exercises the WebKit bridge, a temporary status item and the macOS visibility assertion. It tests protected switch changes against in-memory data.

@@ -5,7 +5,7 @@ mkdir -p build
 staging="$(mktemp -d "$PWD/build/integration.XXXXXX")"
 cleanup() {
     pkill -f "^$fixture/Contents/MacOS/ClearMenu$" 2>/dev/null || true
-    defaults delete local.clearmenu.integration profiles-v1 2>/dev/null || true
+    defaults delete local.clearmenu.integration visibility-v2 2>/dev/null || true
     rm -rf "$staging"
 }
 trap cleanup EXIT
@@ -34,7 +34,7 @@ xcrun swiftc -warnings-as-errors -swift-version 6 -D CLEARMENU_TEST -import-objc
     native/main.swift native/LiveActivityMonitor.swift native/NativeMenuBar.swift "$staging/MenuBarBridge.o" -o "$app/Contents/MacOS/ClearMenu"
 codesign --force --sign - "$fixture"
 codesign --force --sign - "$app"
-defaults delete local.clearmenu.integration profiles-v1 2>/dev/null || true
+defaults delete local.clearmenu.integration visibility-v2 2>/dev/null || true
 open -n -g -a "$fixture"
 status=0
 open -n -W --stdout "$staging/stdout" --stderr "$staging/stderr" -a "$app" || status=$?

@@ -10,8 +10,7 @@ const rows = [
 
 const snapshot = {
   items: rows,
-  profiles: [{ id: "everyday", name: "Everyday", count: 2 }, { id: "focus", name: "Focus", count: 0 }],
-  selected: "everyday", trusted: true, available: true,
+trusted: true, available: true,
   busy: false, scanning: false, error: "", revealUntil: 0, shortcut: true, hideNewItems: true,
 }
 
@@ -32,13 +31,13 @@ test.beforeEach(async ({ page }) => {
   await expect.poll(() => page.evaluate(() => typeof window.clearMenuUpdate)).toBe("function")
 })
 
-test("loads real rows, counts and privacy text from the native snapshot", async ({ page }) => {
+test("loads real rows, counts and switches from the native snapshot", async ({ page }) => {
   await update(page)
   await expect(page.getByRole("heading", { name: "Menu bar", exact: true })).toBeVisible()
   await expect(page.getByRole("listitem")).toHaveCount(5)
-  await expect(page.getByText("3 visible")).toBeVisible()
-  await expect(page.getByText("2 hidden by this layout")).toBeVisible()
-  await expect(page.getByText("ClearMenu never requests it.")).toBeVisible()
+  await expect(page.getByText("3 allowed")).toBeVisible()
+  await expect(page.getByText("2 hidden")).toBeVisible()
+  await expect(page.getByRole("navigation")).toHaveCount(0)
   await expectMessages(page)
 })
 
@@ -49,7 +48,7 @@ test("combines case-insensitive search and filters, and clears with Escape", asy
   await search.fill("  sLaC ")
   await expect(page.getByRole("listitem")).toHaveCount(1)
   await expect(page.getByText("Slack", { exact: true })).toBeVisible()
-  await page.getByRole("tab", { name: "Visible" }).click()
+  await page.getByRole("tab", { name: "Allowed" }).click()
   await expect(page.getByText("No matching apps")).toBeVisible()
   await search.press("Escape")
   await expect(page.getByRole("listitem")).toHaveCount(3)
@@ -66,7 +65,7 @@ test("supports keyboard search, clear and arrow-key filter navigation", async ({
   await expect(search).toBeEmpty()
   await page.getByRole("tab", { name: "All", exact: true }).focus()
   await page.keyboard.press("ArrowRight")
-  await expect(page.getByRole("tab", { name: "Visible" })).toHaveAttribute("aria-selected", "true")
+  await expect(page.getByRole("tab", { name: "Allowed" })).toHaveAttribute("aria-selected", "true")
 })
 
 test("switch previews pending changes and rolls back after failure", async ({ page }) => {
@@ -95,37 +94,13 @@ test("switch previews pending changes and rolls back after failure", async ({ pa
   await expect(page.getByText("Hiding…", { exact: true })).toBeVisible()
 })
 
-test("switch layouts and reset the search and filters", async ({ page }) => {
-  await update(page)
-  await page.getByRole("searchbox").fill("zoom")
-  await page.getByRole("tab", { name: "Hidden" }).click()
-  await page.getByRole("button", { name: "Focus", exact: true }).click()
-  await expectMessages(page, { action: "select", id: "focus" })
-  await update(page, { selected: "focus", items: rows.map(item => ({ ...item, hidden: false })) })
-  await expect(page.getByRole("heading", { name: "Focus" })).toBeVisible()
-  await expect(page.getByRole("searchbox")).toBeEmpty()
-  await expect(page.getByRole("tab", { name: "All", exact: true })).toHaveAttribute("aria-selected", "true")
-})
-
-test("validate a new layout and confirm before deleting a layout", async ({ page }) => {
-  await update(page)
-  await page.getByRole("button", { name: "New layout" }).click()
-  const name = page.getByRole("textbox", { name: "New layout", exact: true })
-  await expect(name).toBeFocused()
-  await expect(page.getByRole("button", { name: "Create", exact: true })).toBeDisabled()
-  await name.fill("everyday")
-  await expect(page.getByText("That layout name is already in use.")).toBeVisible()
-  await expect(page.getByRole("button", { name: "Create", exact: true })).toBeDisabled()
-  await name.fill("Presentation")
-  await name.press("Enter")
-  await expectMessages(page, { action: "create", name: "Presentation" })
-  await update(page, { selected: "focus" })
-  await page.getByRole("button", { name: "Delete Focus" }).click()
-  await page.getByRole("button", { name: "Cancel" }).click()
-  await expectMessages(page, { action: "create", name: "Presentation" })
-  await page.getByRole("button", { name: "Delete Focus" }).click()
-  await page.getByRole("button", { name: "Delete layout" }).click()
-  await expectMessages(page, { action: "create", name: "Presentation" }, { action: "delete", id: "focus" })
+test("offers macOS settings when an allowed icon may still be blocked", async ({ page }) => {
+  await update(page, { showWarning: true })
+  await expect(page.getByText("Icon still missing?")).toBeVisible()
+  await page.getByRole("button", { name: "Full Disk Access" }).click()
+  await expectMessages(page, { action: "fullDiskAccess" })
+  await update(page, { showWarning: false })
+  await expect(page.getByText("Icon still missing?")).toHaveCount(0)
 })
 
 test("reveal all and hide again send distinct actions", async ({ page }) => {
@@ -133,7 +108,7 @@ test("reveal all and hide again send distinct actions", async ({ page }) => {
   await page.getByRole("button", { name: "Reveal all" }).click()
   await expectMessages(page, { action: "reveal" })
   await update(page, { revealUntil: Date.now() + 15_000 })
-  await expect(page.getByText("All apps revealed temporarily")).toBeVisible()
+  await expect(page.getByText("Temporarily revealed")).toBeVisible()
   await page.getByRole("button", { name: /Hide again ·/ }).click()
   await expectMessages(page, { action: "reveal" }, { action: "endReveal" })
 })
@@ -141,11 +116,10 @@ test("reveal all and hide again send distinct actions", async ({ page }) => {
 test("handles permission, scanning and unavailable OS states", async ({ page }) => {
   await update(page, { trusted: false, items: [] })
   await expect(page.getByText("Waiting for Accessibility")).toBeVisible()
-  await expect(page.getByText("2 hidden by this layout")).toBeVisible()
-  await expect(page.getByText("0 visible")).toHaveCount(0)
-  await update(page, { trusted: false, items: [], profiles: snapshot.profiles.map(profile => ({ ...profile, count: 0 })) })
-  await expect(page.getByText("App counts need Accessibility")).toBeVisible()
-  await expect(page.getByText("0 hidden by this layout")).toHaveCount(0)
+  await expect(page.getByText("Discovery paused")).toBeVisible()
+  await expect(page.getByText("0 allowed")).toHaveCount(0)
+  await update(page, { trusted: false, items: rows.filter(item => item.hidden) })
+  await expect(page.getByText("2 hidden")).toBeVisible()
   await page.getByRole("button", { name: "Open Settings" }).click()
   await expectMessages(page, { action: "permission" })
   await update(page, { scanning: true, items: [] })
@@ -165,6 +139,16 @@ for (const [width, colorScheme] of [[860, "light"], [420, "dark"]]) {
     await update(page)
     await expect(page.getByRole("listitem")).toHaveCount(5)
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+    await page.evaluate(() => document.fonts.ready)
+    for (const selector of ["h1", "input", "button", ".item-name strong", "label"]) {
+      const style = await page.locator(selector).first().evaluate(el => {
+        const { fontFamily, fontWeight } = getComputedStyle(el)
+        return [fontFamily, fontWeight, document.fonts.check(fontWeight + ' 13px "Plus Jakarta Sans"')]
+      })
+      expect(style[0]).toContain("Plus Jakarta Sans")
+      expect(Number(style[1])).toBeGreaterThanOrEqual(400)
+      expect(style[2]).toBe(true)
+    }
     expect(errors).toEqual([])
     await page.screenshot({ path: info.outputPath("menu-bar.png"), fullPage: true })
   })

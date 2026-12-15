@@ -36,7 +36,7 @@ export function Input({ className, ...props }) {
 
 export function Switch({ className, ...props }) {
   return (
-    <SwitchPrimitive.Root data-slot="switch" className={cn("inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full bg-switch-off p-0.5 transition-colors data-[state=checked]:bg-primary focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-55", className)} {...props}>
+    <SwitchPrimitive.Root data-slot="switch" className={cn("inline-flex h-6 w-10 shrink-0 cursor-pointer items-center rounded-full bg-switch-off p-1 transition-colors data-[state=checked]:bg-primary focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-55", className)} {...props}>
       <SwitchPrimitive.Thumb data-slot="switch-thumb" className="pointer-events-none block size-4 rounded-full bg-white shadow-sm transition-transform data-[state=checked]:translate-x-4" />
     </SwitchPrimitive.Root>
   )
@@ -45,10 +45,10 @@ export function Switch({ className, ...props }) {
 export const Tabs = TabsPrimitive.Root
 export const TabsContent = TabsPrimitive.Content
 export function TabsList({ className, ...props }) {
-  return <TabsPrimitive.List data-slot="tabs-list" className={cn("inline-flex min-w-0 items-center gap-0.5 rounded-lg bg-muted p-1", className)} {...props} />
+  return <TabsPrimitive.List data-slot="tabs-list" className={cn("inline-flex min-w-0 items-center gap-1 rounded-lg bg-muted p-1", className)} {...props} />
 }
 export function TabsTrigger({ className, ...props }) {
-  return <TabsPrimitive.Trigger data-slot="tabs-trigger" className={cn("cursor-pointer rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap text-muted-foreground focus-visible:outline-2 focus-visible:outline-offset-2 data-[state=active]:bg-card data-[state=active]:text-foreground data-[state=active]:shadow-sm", className)} {...props} />
+  return <TabsPrimitive.Trigger data-slot="tabs-trigger" className={cn("cursor-pointer rounded-md px-2 h-7 text-xs font-semibold transition-colors whitespace-nowrap text-muted-foreground focus-visible:outline-2 focus-visible:outline-offset-2 data-[state=active]:bg-card data-[state=active]:text-foreground data-[state=active]:shadow-sm", className)} {...props} />
 }
 
 export function Alert({ className, ...props }) {

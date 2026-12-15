@@ -1,3 +1,6 @@
+#if !CLEARMENU_TEST
+import Sparkle
+#endif
 import AppKit
 import ApplicationServices
 import Carbon
@@ -23,18 +26,40 @@ enum SystemItem: Int, CaseIterable {
         }
     }
 
+    static let nativelyHideable: [SystemItem] = [.battery, .wifi]
+
+    var controlCenterKey: String? {
+        switch self {
+        case .battery: "Battery"
+        case .wifi: "WiFi"
+        default: nil
+        }
+    }
+
     static let entries = Dictionary(uniqueKeysWithValues: allCases.compactMap(\.entry).map { ($0.id, $0) })
 }
 
-struct Profile: Codable {
-    var id: String
-    var name: String
-    var hidden: [String: String] = [:]
-}
-
 struct Preferences: Codable {
-    var profiles = [Profile(id: "everyday", name: "Everyday"), Profile(id: "focus", name: "Focus")]
-    var selected = "everyday"
+    var hidden: [String: String] = [:]
+
+    static func migrate(_ data: Data) -> Preferences? {
+        struct Legacy: Decodable {
+            struct Profile: Decodable {
+                let id: String
+                let hidden: [String: String]
+            }
+            let profiles: [Profile]
+            let selected: String
+            let hideNewItems: Bool?
+            let hideLiveActivities: Bool?
+            let knownMenuBarApps: Set<String>?
+        }
+        guard let old = try? JSONDecoder().decode(Legacy.self, from: data),
+              let active = old.profiles.first(where: { $0.id == old.selected }) ?? old.profiles.first else { return nil }
+        return Preferences(hidden: active.hidden, hideNewItems: old.hideNewItems,
+                           hideLiveActivities: old.hideLiveActivities, knownMenuBarApps: old.knownMenuBarApps)
+    }
+
     var hideNewItems: Bool?
     var hideLiveActivities: Bool?
     var knownMenuBarApps: Set<String>?
@@ -45,22 +70,18 @@ struct Preferences: Codable {
 
     mutating func removeTestApps() {
         knownMenuBarApps?.subtract(Self.testBundleIDs)
-        for index in profiles.indices {
-            for id in Self.testBundleIDs { profiles[index].hidden.removeValue(forKey: id) }
-        }
+        for id in Self.testBundleIDs { hidden.removeValue(forKey: id) }
     }
 
     func recordingDiscovery(_ entries: [Entry]) -> Preferences? {
-        let known = knownMenuBarApps ?? Set(profiles.flatMap { $0.hidden.keys })
+        let known = knownMenuBarApps ?? Set(hidden.keys)
         let newApps = entries.filter { !known.contains($0.id) }
         guard knownMenuBarApps == nil || !newApps.isEmpty else { return nil }
         var updated = self
         updated.knownMenuBarApps = known.union(newApps.map(\.id))
         // Establish a baseline on first discovery, including after an upgrade.
         if knownMenuBarApps != nil && automaticallyHidesNewItems {
-            for index in updated.profiles.indices {
-                for app in newApps { updated.profiles[index].hidden[app.id] = app.name }
-            }
+            for app in newApps { updated.hidden[app.id] = app.name }
         }
         return updated
     }
@@ -150,7 +171,7 @@ extension NSImage {
     private var entries: [String: Entry] = [:]
     private var statusItem: NSStatusItem!
     private let statusPopover = NSPopover()
-    private var popoverLayout: NSTextField?
+    private var popoverStatus: NSTextField?
     private var popoverReveal: NSButton?
     private var hotkey: EventHotKeyRef?
     private var eventHandler: EventHandlerRef?
@@ -161,8 +182,12 @@ extension NSImage {
     private var scanning = false
     private var applying = false
     private var pendingToggle: (id: String, hidden: Bool)?
+    // Apps last handed to the per-app macOS switches, and the task that releases
+    // the short-lived assertion used to hide newly switched-off apps instantly.
+    private var lastNativeTargets: Set<String> = []
+    private var bridgeTask: Task<Void, Never>?
     private var error: String?
-    private var retryRequest: (Preferences, Date?)?
+    private var retryRequest: (Preferences, Date?, String?)?
     private var revealUntil: Date?
     private let liveActivities = LiveActivityMonitor()
     private var activityPaused = false
@@ -191,22 +216,27 @@ extension NSImage {
     private var lastTrusted = AXIsProcessTrusted()
     private var timer: Timer?
     private var scanTicker = 0
-    private var active: Profile { saved.profiles.first { $0.id == saved.selected } ?? saved.profiles[0] }
+    private var showWarning = false
+    #if !CLEARMENU_TEST
+    private let updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+    #endif
 
     private var apps: [NSRunningApplication] {
         NSWorkspace.shared.runningApplications.filter { !$0.isTerminated && $0.bundleIdentifier != nil }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if let data = UserDefaults.standard.data(forKey: "profiles-v1"),
-           let existing = try? JSONDecoder().decode(Preferences.self, from: data),
-           !existing.profiles.isEmpty,
-           existing.profiles.contains(where: { $0.id == existing.selected }) {
+        installMenu()
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: "visibility-v2"),
+           let existing = try? JSONDecoder().decode(Preferences.self, from: data) {
             saved = existing
-            #if !CLEARMENU_TEST
-            saved.removeTestApps()
-            #endif
+        } else if let data = defaults.data(forKey: "profiles-v1"), let migrated = Preferences.migrate(data) {
+            saved = migrated
         }
+        #if !CLEARMENU_TEST
+        saved.removeTestApps()
+        #endif
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.image = NSImage(systemSymbolName: "rectangle.topthird.inset.filled", accessibilityDescription: "ClearMenu")
         statusItem.button?.setAccessibilityLabel("ClearMenu")
@@ -236,6 +266,7 @@ extension NSImage {
         timer?.invalidate()
         liveActivities.stop()
         #if !CLEARMENU_TEST
+        applyNativeSystemItems(hiding: [])
         do { try nativeMenuBar.restoreOnQuit() }
         catch { NSLog("ClearMenu will retry restoring menu bar switches on next launch: %@", error.localizedDescription) }
         #endif
@@ -274,11 +305,10 @@ extension NSImage {
         }
         let title = NSTextField(labelWithString: "ClearMenu")
         title.font = NSFont(name: "PlusJakartaSans-Bold", size: 16) ?? .boldSystemFont(ofSize: 16)
-        let layout = NSTextField(wrappingLabelWithString: "")
-        layout.font = NSFont(name: "PlusJakartaSans-Regular", size: 12) ?? .systemFont(ofSize: 12)
-        layout.textColor = .secondaryLabelColor
-        layout.maximumNumberOfLines = 2
-        popoverLayout = layout
+        let status = NSTextField(labelWithString: "")
+        status.font = NSFont(name: "PlusJakartaSans-Regular", size: 12) ?? .systemFont(ofSize: 12)
+        status.textColor = .secondaryLabelColor
+        popoverStatus = status
 
         let open = NSButton(title: "Open ClearMenu", target: self, action: #selector(openWindow))
         open.bezelStyle = .rounded
@@ -297,15 +327,19 @@ extension NSImage {
         actions.spacing = 8
         let separator = NSBox()
         separator.boxType = .separator
-        let content = NSStackView(views: [title, layout, separator, open, actions])
+        let check = NSButton(title: "Check for Updates…", target: self, action: #selector(checkForUpdates))
+        check.bezelStyle = .rounded
+        check.font = open.font
+        check.controlSize = .large
+        let content = NSStackView(views: [title, status, separator, open, check, actions])
         content.orientation = .vertical
         content.alignment = .leading
         content.spacing = 8
-        content.setCustomSpacing(12, after: layout)
+        content.setCustomSpacing(12, after: status)
         content.translatesAutoresizingMaskIntoConstraints = false
 
         let controller = NSViewController()
-        controller.view = NSView(frame: NSRect(x: 0, y: 0, width: 254, height: 158))
+        controller.view = NSView(frame: NSRect(x: 0, y: 0, width: 268, height: 204))
         controller.view.addSubview(content)
         NSLayoutConstraint.activate([
             content.leadingAnchor.constraint(equalTo: controller.view.leadingAnchor, constant: 16),
@@ -313,7 +347,7 @@ extension NSImage {
             content.centerYAnchor.constraint(equalTo: controller.view.centerYAnchor),
             separator.widthAnchor.constraint(equalTo: content.widthAnchor),
             open.widthAnchor.constraint(equalTo: content.widthAnchor),
-            layout.widthAnchor.constraint(equalTo: content.widthAnchor),
+            check.widthAnchor.constraint(equalTo: content.widthAnchor),
         ])
         statusPopover.contentViewController = controller
         statusPopover.contentSize = controller.view.frame.size
@@ -321,15 +355,26 @@ extension NSImage {
     }
 
     private func updateStatusPopover() {
-        let count = active.hidden.count
-        popoverLayout?.stringValue = "\(active.name) · \(count) hidden"
-        popoverReveal?.title = revealUntil == nil ? "Reveal for 15 seconds" : "Restore layout"
+        let count = saved.hidden.count
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        let summary = revealUntil == nil ? "\(count) hidden" : "Revealed"
+        popoverStatus?.stringValue = "\(version) (Build \(build))  ·  \(summary)"
+        popoverReveal?.title = revealUntil == nil ? "Reveal for 15 seconds" : "Hide again"
         popoverReveal?.isEnabled = !applying && (count > 0 || revealUntil != nil)
     }
 
     @objc private func togglePopoverReveal() {
         if revealUntil == nil { reveal() }
         else { apply(saved, reveal: nil) }
+    }
+
+    @objc private func checkForUpdates() {
+        statusPopover.close()
+        #if !CLEARMENU_TEST
+        NSApp.activate()
+        updater.checkForUpdates(nil)
+        #endif
     }
 
     @objc private func openWindow() {
@@ -350,6 +395,33 @@ extension NSImage {
         return false
     }
     @objc private func quit() { NSApp.terminate(nil) }
+    private func installMenu() {
+        let main = NSMenu()
+        let appMenu = NSMenu(title: "ClearMenu")
+        appMenu.addItem(withTitle: "Keep Running in Menu Bar", action: #selector(keepRunningInMenuBar), keyEquivalent: "q").target = self
+        let quitItem = appMenu.addItem(withTitle: "Quit ClearMenu", action: #selector(quit), keyEquivalent: "q")
+        quitItem.target = self
+        quitItem.keyEquivalentModifierMask = [.command, .option]
+        let appItem = NSMenuItem()
+        appItem.submenu = appMenu
+        main.addItem(appItem)
+        let fileMenu = NSMenu(title: "File")
+        fileMenu.addItem(withTitle: "Close Window", action: #selector(closeWindow), keyEquivalent: "w").target = self
+        let fileItem = NSMenuItem()
+        fileItem.submenu = fileMenu
+        main.addItem(fileItem)
+        NSApp.mainMenu = main
+    }
+
+    @objc private func closeWindow() {
+        if statusPopover.isShown { statusPopover.close() }
+        else { NSApp.keyWindow?.performClose(nil) }
+    }
+
+    @objc private func keepRunningInMenuBar() {
+        statusPopover.close()
+        window?.performClose(nil)
+    }
     @objc private func reveal() { apply(saved, reveal: Date().addingTimeInterval(15)) }
 
     private func showWindow(search: Bool = false) {
@@ -409,7 +481,7 @@ extension NSImage {
                 // If restoration fails, remain in the fully visible state and surface the error.
                 revealUntil = nil
                 apply(saved, reveal: nil)
-            } else if rosterChanged && revealUntil == nil && !active.hidden.isEmpty {
+            } else if rosterChanged && revealUntil == nil && !saved.hidden.isEmpty {
                 apply(saved, reveal: nil)
             }
             lastRunning = running
@@ -442,9 +514,9 @@ extension NSImage {
             }
             let running = apps
             var next: [String: Entry] = [:]
-            // Preserve known owners while an assertion has removed their AX extras.
-            let hidden = Set(active.hidden.keys)
-            for entry in entries.values where hidden.contains(entry.id) && running.contains(where: { $0.bundleIdentifier == entry.id }) {
+            // MenuBarAgent may take several scans to republish an enabled icon.
+            let runningIDs = Set(running.compactMap(\.bundleIdentifier))
+            for entry in entries.values where runningIDs.contains(entry.id) {
                 next[entry.id] = entry
             }
             for var entry in discovered {
@@ -458,7 +530,7 @@ extension NSImage {
             entries = next
             scanning = false
             if !applying, retryRequest == nil, let proposed = saved.recordingDiscovery(discovered) {
-                if proposed.profiles.first(where: { $0.id == proposed.selected })?.hidden == active.hidden {
+                if proposed.hidden == saved.hidden {
                     save(proposed)
                     publish()
                 } else {
@@ -473,21 +545,72 @@ extension NSImage {
     private func save(_ preferences: Preferences) {
         saved = preferences
         if let data = try? JSONEncoder().encode(preferences) {
-            UserDefaults.standard.set(data, forKey: "profiles-v1")
+            UserDefaults.standard.set(data, forKey: "visibility-v2")
         }
+    }
+
+    private func scheduleBridgeRelease() {
+        bridgeTask?.cancel()
+        bridgeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            while let self, !Task.isCancelled {
+                if !self.applying {
+                    // Native switches are already applied, so this pass drops the assertion.
+                    self.apply(self.saved, reveal: self.revealUntil)
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+    }
+
+    private static let nativeSystemJournalKey = "native-system-items-managed-v1"
+
+    /// Flips the per-host Control Center switches for Battery and Wi-Fi (8 = hidden,
+    /// 18 = shown). Items ClearMenu did not hide are left as the user set them.
+    private func applyNativeSystemItems(hiding desired: Set<SystemItem>) {
+        let managed = Set(UserDefaults.standard.stringArray(forKey: Self.nativeSystemJournalKey) ?? [])
+        var owned = Set<String>()
+        for item in SystemItem.nativelyHideable {
+            guard let key = item.controlCenterKey else { continue }
+            if desired.contains(item) {
+                Self.writeControlCenter(key, 8)
+                owned.insert(key)
+            } else if managed.contains(key) {
+                Self.writeControlCenter(key, 18)
+            }
+        }
+        UserDefaults.standard.set(owned.sorted(), forKey: Self.nativeSystemJournalKey)
+    }
+
+    private static func writeControlCenter(_ key: String, _ value: Int) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+        process.arguments = ["-currentHost", "write", "com.apple.controlcenter", key, "-int", String(value)]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try? process.run()
+        process.waitUntilExit()
     }
 
     private func apply(_ proposed: Preferences, reveal date: Date?, toggling id: String? = nil) {
         guard !applying else { return }
-        let hidden = proposed.profiles.first { $0.id == proposed.selected }?.hidden ?? [:]
+        let hidden = proposed.hidden
         let running = Set(apps.compactMap(\.bundleIdentifier)).union([ownID])
         let targets = Set(hidden.keys).intersection(running).subtracting([ownID])
+        // Battery and Wi-Fi have their own macOS menu bar switches, so they are hidden
+        // natively. Only items macOS cannot hide (Clock, Control Center) still need the
+        // assessment-mode assertion, which also locks out Notification Center.
+        #if !CLEARMENU_TEST
+        let nativeSystemHidden = Set(SystemItem.nativelyHideable.filter { item in
+            item.entry.map { hidden[$0.id] != nil } ?? false
+        })
+        applyNativeSystemItems(hiding: date == nil ? nativeSystemHidden : [])
+        #endif
         let systemItems = SystemItem.allCases.filter { item in
-            item.entry.map { hidden[$0.id] == nil } ?? true
+            SystemItem.nativelyHideable.contains(item) || (item.entry.map { hidden[$0.id] == nil } ?? true)
         }
-        let shouldRestrict = !targets.isEmpty || systemItems.count < SystemItem.allCases.count
         let pause = shouldPause(for: proposed)
-        let allowed = date == nil && shouldRestrict && !pause ? running.subtracting(targets) : nil
         applying = true
         pendingToggle = id.map { ($0, hidden[$0] != nil) }
         retryRequest = nil
@@ -496,31 +619,51 @@ extension NSImage {
         activityUsesNativeHiding = false
         publish()
         Task { [self] in
-            #if !CLEARMENU_TEST
+            // Apps are hidden with the per-app macOS menu bar switches whenever possible.
+            // The assessment-mode assertion also locks out Notification Center (clicking
+            // the clock stops working), so it is only used for system items, for the
+            // opt-in "Hide Live Activities", or as a fallback without Full Disk Access.
+            // Apps the assessment-mode assertion still has to hide.
+            #if CLEARMENU_TEST
+            let assertionTargets = targets
+            #else
+            let assertionTargets: Set<String>
+            let nativeTargets = date == nil && proposed.hideLiveActivities != true ? targets : []
+            let showing = id.flatMap { hidden[$0] == nil && !$0.hasPrefix("system:") ? $0 : nil }
+            if id != nil { showWarning = false }
             do {
-                let nativeTargets = pause && date == nil ? targets : []
-                try await nativeMenuBar.apply(hiding: nativeTargets)
-                activityUsesNativeHiding = !nativeTargets.isEmpty
+                try await nativeMenuBar.apply(hiding: nativeTargets, showing: showing)
+                // MenuBarAgent picks up switch changes only after a delay. Hide newly
+                // switched-off apps with the assertion right away, then release it.
+                let fresh = nativeTargets.subtracting(lastNativeTargets)
+                lastNativeTargets = nativeTargets
+                assertionTargets = nativeTargets.isEmpty ? targets : fresh
+                if !fresh.isEmpty { scheduleBridgeRelease() }
+                activityUsesNativeHiding = pause && !nativeTargets.isEmpty
+            } catch NativeMenuBarError.settingsUnavailable where !nativeTargets.isEmpty || showing != nil {
+                lastNativeTargets = []
+                assertionTargets = targets
+                nativeHidingUnavailable = true
+                showWarning = showing != nil || showWarning
             } catch {
-                if pause && date == nil {
-                    nativeHidingUnavailable = !targets.isEmpty
-                } else {
-                    applying = false
-                    pendingToggle = nil
-                    self.error = "Couldn’t restore macOS menu bar switches. Check Full Disk Access and retry."
-                    retryRequest = (proposed, date)
-                    publish()
-                    return
-                }
+                lastNativeTargets = []
+                applying = false
+                pendingToggle = nil
+                self.error = error.localizedDescription
+                retryRequest = (proposed, date, id)
+                publish()
+                return
             }
             #endif
+            let shouldRestrict = !assertionTargets.isEmpty || systemItems.count < SystemItem.allCases.count
+            let allowed = date == nil && shouldRestrict && !pause ? running.subtracting(assertionTargets) : nil
             visibility.apply(allowed: allowed, systemItems: systemItems) { [weak self] failure in
                 guard let self else { return }
                 self.applying = false
                 self.pendingToggle = nil
                 self.error = failure
                 if failure != nil {
-                    self.retryRequest = (proposed, date)
+                    self.retryRequest = (proposed, date, id)
                 } else {
                     self.revealUntil = date
                     self.activityPaused = pause
@@ -539,6 +682,7 @@ extension NSImage {
                 exit(1)
             }
             print("PASS: \(message)")
+            fflush(nil)
         }
 
         func waitFor(_ message: String, condition: @MainActor () async throws -> Bool) async {
@@ -558,7 +702,7 @@ extension NSImage {
 
         await waitFor("bundled WKWebView sends ready") { ready }
         await waitFor("native state renders in bundled UI") {
-            (try await evaluate("document.querySelector('.summary-text h2').textContent") as? String) == self.active.name
+            (try await evaluate("document.querySelector('h1').textContent") as? String) == "Menu bar"
         }
         let existingWindow = window
         let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
@@ -570,6 +714,7 @@ extension NSImage {
         window?.close()
         statusItem.button?.performClick(nil)
         await waitFor("status click shows the native popover") { self.statusPopover.isShown }
+        require(popoverStatus?.stringValue.contains("Build " + (Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")) == true, "popover includes build number")
         require(window?.isVisible == false, "status click leaves the main window closed")
         statusItem.button?.performClick(nil)
         await waitFor("clicking the icon again dismisses the popover") { !self.statusPopover.isShown }
@@ -585,8 +730,9 @@ extension NSImage {
                 && NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid()
         }
         require(CMAssessmentAvailable(), "macOS visibility API available")
-        let oldData = Data(#"{"profiles":[{"id":"everyday","name":"Everyday","hidden":{}}],"selected":"everyday"}"#.utf8)
-        let previous = try? JSONDecoder().decode(Preferences.self, from: oldData)
+        let oldData = Data(#"{"profiles":[{"id":"a","hidden":{}},{"id":"b","hidden":{"app":"Example"}}],"selected":"b"}"#.utf8)
+        let previous = Preferences.migrate(oldData)
+        require(previous?.hidden == ["app": "Example"], "migration keeps the selected visibility choices")
         require(previous?.automaticallyHidesNewItems == true, "existing preferences default to hiding new items")
         let permitted = ["bundle": ["_0": "local.test.permitted"]]
         let denied = ["bundle": ["_0": "local.test.denied"]]
@@ -600,6 +746,10 @@ extension NSImage {
         require(remaining.isEmpty && (restoredRows[1] as? [String: Any])?["isAllowed"] as? Bool == true
             && (restoredRows[3] as? [String: Any])?["isAllowed"] as? Bool == false
             && restoredRows[5] as? String == "untouched", "native restoration preserves other apps and metadata")
+        let (shown, journal) = try! NativeMenuBar.update(appliedData, previous: owned, desired: owned, showing: "local.test.denied")
+        let shownRows = try! PropertyListSerialization.propertyList(from: shown, format: nil) as! [Any]
+        require(journal == owned && (shownRows[3] as? [String: Any])?["isAllowed"] as? Bool == true
+            && (shownRows[1] as? [String: Any])?["isAllowed"] as? Bool == false, "explicit Show repairs only the requested switch")
         var activityLog = LiveActivities()
         let started = LiveActivityEvent(eventMessage: LiveActivities.start + "AABBCCDD", timestamp: "2026-12-03 12:00:00.000000+0000", processID: 1)
         let ended = LiveActivityEvent(eventMessage: LiveActivities.stop[1] + "AABBCCDD", timestamp: "2026-12-03 12:01:00.000000+0000", processID: 1)
@@ -612,24 +762,31 @@ extension NSImage {
         let existing = Entry(id: "local.example.existing", name: "Existing")
         let newcomer = Entry(id: "local.example.new", name: "New")
         let baseline = Preferences().recordingDiscovery([existing])
-        require(baseline?.profiles.allSatisfy { $0.hidden.isEmpty } == true, "first discovery preserves existing icons")
+        require(baseline?.hidden.isEmpty == true, "first discovery preserves existing icons")
         let updated = baseline?.recordingDiscovery([existing, newcomer])
-        require(updated?.profiles.allSatisfy { $0.hidden[newcomer.id] != nil && $0.hidden[existing.id] == nil } == true, "new apps hide in every layout")
+        require(updated?.hidden[newcomer.id] != nil && updated?.hidden[existing.id] == nil, "new apps hide when requested")
         require(updated?.recordingDiscovery([newcomer]) == nil, "returning apps keep their prior visibility")
         var disabled = baseline ?? Preferences()
         disabled.hideNewItems = false
         let visibleNewcomer = disabled.recordingDiscovery([newcomer])
-        require(visibleNewcomer?.profiles.allSatisfy { $0.hidden.isEmpty } == true && visibleNewcomer?.knownMenuBarApps?.contains(newcomer.id) == true, "disabled auto-hide remembers new apps without hiding them")
+        require(visibleNewcomer?.hidden.isEmpty == true && visibleNewcomer?.knownMenuBarApps?.contains(newcomer.id) == true, "disabled auto-hide remembers new apps without hiding them")
         await waitFor("Wi-Fi system control appears in the bundled UI") {
             (try await evaluate("!!document.querySelector('[aria-label=\"Show Wi-Fi in menu bar\"]')") as? Bool) == true
         }
-        _ = try? await evaluate("document.querySelector('[aria-label=\"Show Wi-Fi in menu bar\"]').click()")
-        await waitFor("macOS accepts system-item-only hide") {
-            self.active.hidden["system:wifi"] != nil && !self.applying && self.error == nil
+        await waitFor("interface has acknowledged the previous change") {
+            (try await evaluate("!!document.querySelector('[role=switch]:not(:disabled)')") as? Bool) == true
         }
         _ = try? await evaluate("document.querySelector('[aria-label=\"Show Wi-Fi in menu bar\"]').click()")
-        await waitFor("system control restores the original layout") {
-            self.active.hidden["system:wifi"] == nil && !self.applying && self.error == nil
+        await waitFor("macOS accepts system-item-only hide") {
+            let off = try await evaluate("document.querySelector('[aria-label=\"Show Wi-Fi in menu bar\"]').getAttribute('aria-checked')") as? String
+            return off == "false" && self.saved.hidden["system:wifi"] != nil && !self.applying && self.error == nil
+        }
+        await waitFor("interface has acknowledged the previous change") {
+            (try await evaluate("!!document.querySelector('[role=switch]:not(:disabled)')") as? Bool) == true
+        }
+        _ = try? await evaluate("document.querySelector('[aria-label=\"Show Wi-Fi in menu bar\"]').click()")
+        await waitFor("system control restores the original visibility") {
+            self.saved.hidden["system:wifi"] == nil && !self.applying && self.error == nil
         }
         let fixtureID = "local.clearmenu.fixture"
         await waitFor("native status-item fixture running") {
@@ -640,9 +797,12 @@ extension NSImage {
         await waitFor("fixture appears in production UI") {
             (try await evaluate("!!document.querySelector('[aria-label=\"Show ClearMenu Test Fixture in menu bar\"]')") as? Bool) == true
         }
+        await waitFor("interface has acknowledged the previous change") {
+            (try await evaluate("!!document.querySelector('[role=switch]:not(:disabled)')") as? Bool) == true
+        }
         _ = try? await evaluate("document.querySelector('[aria-label=\"Show ClearMenu Test Fixture in menu bar\"]').click()")
         await waitFor("native macOS assertion accepted and hidden choice committed") {
-            self.active.hidden[fixtureID] != nil && !self.applying
+            self.saved.hidden[fixtureID] != nil && !self.applying
         }
         await waitFor("UI reflects acknowledged hide") {
             (try await evaluate("document.querySelector('[aria-label=\"Show ClearMenu Test Fixture in menu bar\"]').getAttribute('aria-checked')") as? String) == "false"
@@ -666,18 +826,24 @@ extension NSImage {
         }
         testLiveActivity = false
         synchronizeLiveActivities()
-        await waitFor("ending the activity restores the saved layout") { !self.activityPaused && !self.applying && self.error == nil }
+        await waitFor("ending the activity restores the saved choices") { !self.activityPaused && !self.applying && self.error == nil }
+        await waitFor("interface has acknowledged the previous change") {
+            (try await evaluate("!!document.querySelector('[role=switch]:not(:disabled)')") as? Bool) == true
+        }
         _ = try? await evaluate("Array.from(document.querySelectorAll('button')).find(el => el.textContent === 'Reveal all').click()")
         await waitFor("temporary reveal releases the assertion") { self.revealUntil != nil && !self.applying }
         revealUntil = Date().addingTimeInterval(-1)
         tick()
-        await waitFor("expired reveal reapplies the saved layout") { self.revealUntil == nil && !self.applying && self.error == nil }
-        _ = try? await evaluate("Array.from(document.querySelectorAll('button')).find(el => el.textContent === 'Focus').click()")
-        await waitFor("switching layout releases the hidden-app assertion") { self.active.id == "focus" && self.active.hidden.isEmpty && !self.applying }
+        await waitFor("expired reveal reapplies the saved choices") { self.revealUntil == nil && !self.applying && self.error == nil }
+        await waitFor("interface has acknowledged the previous change") {
+            (try await evaluate("!!document.querySelector('[role=switch]:not(:disabled)')") as? Bool) == true
+        }
+        _ = try? await evaluate("document.querySelector('[aria-label=\"Show ClearMenu Test Fixture in menu bar\"]').click()")
+        await waitFor("enabling releases the hidden-app assertion") { self.saved.hidden.isEmpty && !self.applying && self.error == nil }
         require(UserDefaults.standard.synchronize(), "persist preferences to disk")
-        let stored = UserDefaults.standard.data(forKey: "profiles-v1")
+        let stored = UserDefaults.standard.data(forKey: "visibility-v2")
         let decoded = stored.flatMap { try? JSONDecoder().decode(Preferences.self, from: $0) }
-        require(decoded?.selected == "focus" && decoded?.profiles.first?.hidden[fixtureID] != nil, "both layouts persisted with separate visibility")
+        require(decoded?.hidden.isEmpty == true, "enabled choice persists")
         print("PASS: native integration complete")
         NSApp.terminate(nil)
     }
@@ -698,20 +864,19 @@ extension NSImage {
         if let helper = supplementalEntry(for: "com.openai.sky.CUAService"), roster[helper.id] == nil {
             roster[helper.id] = helper
         }
-        for (id, name) in active.hidden where roster[id] == nil { roster[id] = Entry(id: id, name: name) }
+        for (id, name) in saved.hidden where roster[id] == nil { roster[id] = Entry(id: id, name: name) }
         let snapshot: [String: Any] = [
             "items": roster.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }.map {
-                ["id": $0.id, "name": $0.name, "icon": $0.icon ?? "", "hidden": active.hidden[$0.id] != nil]
+                ["id": $0.id, "name": $0.name, "icon": $0.icon ?? "", "hidden": saved.hidden[$0.id] != nil]
             },
-            "profiles": saved.profiles.map { ["id": $0.id, "name": $0.name, "count": $0.hidden.count] },
-            "selected": saved.selected, "trusted": AXIsProcessTrusted(), "available": CMAssessmentAvailable(),
+            "showWarning": showWarning, "trusted": AXIsProcessTrusted(), "available": CMAssessmentAvailable(),
             "busy": applying, "scanning": scanning, "error": error ?? "",
             "pendingToggle": pendingToggle.map { ["id": $0.id, "hidden": $0.hidden] as [String: Any] } ?? [:],
             "revealUntil": revealUntil.map { $0.timeIntervalSince1970 * 1000 } ?? 0,
             "shortcut": hotkey != nil,
             "hideNewItems": saved.automaticallyHidesNewItems,
             "hideLiveActivities": saved.hideLiveActivities ?? false,
-            "activityPaused": activityPaused && !active.hidden.isEmpty,
+            "activityPaused": activityPaused && !saved.hidden.isEmpty,
             "activityUsesNativeHiding": activityUsesNativeHiding,
             "nativeHidingUnavailable": nativeHidingUnavailable,
         ]
@@ -766,38 +931,16 @@ extension NSImage {
                 NSWorkspace.shared.open(url)
             }
         case "retry":
-            if let (proposed, date) = retryRequest {
-                apply(proposed, reveal: date.flatMap { $0 > Date() ? $0 : nil })
+            if let (proposed, date, id) = retryRequest {
+                apply(proposed, reveal: date.flatMap { $0 > Date() ? $0 : nil }, toggling: id)
             }
-        case "select":
-            guard let id = body["id"] as? String, saved.profiles.contains(where: { $0.id == id }) else { return }
-            var proposed = saved
-            proposed.selected = id
-            apply(proposed, reveal: nil)
-        case "create":
-            guard let name = (body["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !name.isEmpty, name.count <= 32, saved.profiles.count < 20,
-                  !saved.profiles.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else { return }
-            var proposed = saved
-            var profile = active
-            profile.id = UUID().uuidString
-            profile.name = name
-            proposed.profiles.append(profile)
-            proposed.selected = profile.id
-            apply(proposed, reveal: nil)
-        case "delete":
-            guard let id = body["id"] as? String, id != "everyday", saved.profiles.contains(where: { $0.id == id }) else { return }
-            var proposed = saved
-            proposed.profiles.removeAll { $0.id == id }
-            if proposed.selected == id { proposed.selected = "everyday" }
-            apply(proposed, reveal: nil)
         case "toggle":
             guard let id = body["id"] as? String, id != ownID,
-                  let name = (entries[id] ?? SystemItem.entries[id] ?? supplementalEntry(for: id))?.name ?? active.hidden[id],
-                  let index = saved.profiles.firstIndex(where: { $0.id == saved.selected }) else { return }
+                  let name = (entries[id] ?? SystemItem.entries[id] ?? supplementalEntry(for: id))?.name ?? saved.hidden[id] else { return }
             var proposed = saved
-            if proposed.profiles[index].hidden.removeValue(forKey: id) == nil {
-                proposed.profiles[index].hidden[id] = name
+            proposed.knownMenuBarApps?.insert(id)
+            if proposed.hidden.removeValue(forKey: id) == nil {
+                proposed.hidden[id] = name
             }
             apply(proposed, reveal: revealUntil, toggling: id)
         default: break
